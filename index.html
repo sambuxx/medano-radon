@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>RadonData Pro - Análisis de Exposición</title>
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.2/papaparse.min.js"></script>
+    <style>
+        :root { --primary: #2c3e50; --accent: #e74c3c; --bg: #f8f9fa; --success: #27ae60; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: var(--bg); margin: 0; padding: 20px; color: var(--primary); }
+        .dashboard { max-width: 1400px; margin: auto; }
+        .header { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 20px; }
+        .top-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
+        .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 20px; }
+        .grid-half { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        
+        .controls-grid { 
+            display: grid; 
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); 
+            gap: 12px; 
+            padding-top: 15px;
+            border-top: 1px solid #eee;
+        }
+        
+        .control-group { display: flex; flex-direction: column; gap: 4px; }
+        label { font-size: 0.7rem; font-weight: bold; color: #7f8c8d; text-transform: uppercase; }
+        select, input { padding: 8px; border-radius: 6px; border: 1px solid #ddd; font-size: 0.85em; }
+        
+        .stats-bar { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 5px; }
+        .stat-item { background: #f1f3f5; padding: 6px 14px; border-radius: 20px; font-size: 0.85em; font-weight: 600; }
+        .warning { color: white; background: var(--accent) !important; }
+        .dose-highlight { background: var(--primary); color: #00d1b2; }
+        
+        h2, h3 { margin: 0; }
+        #timeline, #heatmap, #histogram { width: 100%; height: 450px; }
+        .hint { font-size: 0.8em; color: #666; font-style: italic; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+<div class="dashboard">
+    <div class="header">
+        <div class="top-row">
+            <div>
+                <h2>RadonData Pro <span style="font-weight: normal; font-size: 0.6em; color: #7f8c8d;">v2.7</span></h2>
+                <div class="stats-bar" id="quick-stats">Esperando archivo CSV...</div>
+            </div>
+            <div class="control-group">
+                <label>Archivo CSV</label>
+                <input type="file" id="csv-input" accept=".csv">
+            </div>
+        </div>
+
+        <div class="controls-grid">
+            <div class="control-group">
+                <label>Inicio Periodo:</label>
+                <input type="date" id="date-start">
+            </div>
+            <div class="control-group">
+                <label>Fin Periodo:</label>
+                <input type="date" id="date-end">
+            </div>
+            <div class="control-group">
+                <label>Ocupación (h/día):</label>
+                <input type="number" id="occupancy" value="24" min="1" max="24">
+            </div>
+            <div class="control-group">
+                <label>Límite (Bq/m³):</label>
+                <input type="number" id="threshold" value="300" step="50">
+            </div>
+            <div class="control-group">
+                <label>Factor Dosis:</label>
+                <input type="number" id="dose-factor" value="0.0000067" step="0.0000001">
+            </div>
+            <div class="control-group">
+                <label>Visualización:</label>
+                <select id="line-style">
+                    <option value="lines">Tendencia Continua</option>
+                    <option value="lines+markers">Puntos Reales</option>
+                    <option value="bar">Gráfico de Barras</option>
+                </select>
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3>Historial Temporal</h3>
+        <div id="timeline"></div>
+    </div>
+
+    <div class="grid-half">
+        <div class="card">
+            <h3>Mapa de Intensidad (Día y Hora)</h3>
+            <div id="heatmap"></div>
+        </div>
+        <div class="card">
+            <h3>Distribución de Niveles</h3>
+            <div id="histogram"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    let rawData = []; 
+    let filteredData = { x: [], y: [], dates: [], labels: [], hours: [] };
+
+    const COLUMN_CONFIG = [
+        { name: 'Bq/m (+0h)', offset: 0 }, { name: 'Bq/m (+0.5h)', offset: 30 },
+        { name: 'Bq/m (+1.0h)', offset: 60 }, { name: 'Bq/m (+1.5h)', offset: 90 },
+        { name: 'Bq/m (+2.0h)', offset: 120 }, { name: 'Bq/m (+2.5h)', offset: 150 }
+    ];
+
+    // Listeners
+    document.getElementById('csv-input').addEventListener('change', handleFile);
+    document.getElementById('line-style').addEventListener('change', updateVisuals);
+    document.getElementById('threshold').addEventListener('change', updateVisuals);
+    document.getElementById('date-start').addEventListener('change', filterAndRender);
+    document.getElementById('date-end').addEventListener('change', filterAndRender);
+    document.getElementById('dose-factor').addEventListener('change', updateVisuals);
+    document.getElementById('occupancy').addEventListener('change', updateVisuals);
+
+    function handleFile(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        Papa.parse(file, {
+            header: true, skipEmptyLines: true,
+            complete: (results) => processInitialData(results.data)
+        });
+    }
+
+    function processInitialData(data) {
+        rawData = [];
+        data.forEach(row => {
+            let dateStr = row['yyyy-MM-dd'] || row['Fecha'];
+            let timeStr = row['H:mm'] || row['Hora'];
+            if(!dateStr || !timeStr) return;
+
+            let baseDate = new Date(`${dateStr.replace(/\//g, '-')}T${timeStr}`);
+            if (isNaN(baseDate)) return;
+
+            COLUMN_CONFIG.forEach(col => {
+                let val = parseFloat(row[col.name]);
+                if (!isNaN(val)) {
+                    let exactTime = new Date(baseDate.getTime() + col.offset * 60000);
+                    rawData.push({ t: exactTime, v: val });
+                }
+            });
+        });
+
+        rawData.sort((a, b) => a.t - b.t);
+
+        if (rawData.length > 0) {
+            document.getElementById('date-start').value = rawData[0].t.toISOString().split('T')[0];
+            document.getElementById('date-end').value = rawData[rawData.length - 1].t.toISOString().split('T')[0];
+        }
+        filterAndRender();
+    }
+
+    function filterAndRender() {
+        const start = new Date(document.getElementById('date-start').value);
+        const end = new Date(document.getElementById('date-end').value);
+        end.setHours(23, 59, 59);
+
+        filteredData = { x: [], y: [], dates: [], labels: [], hours: [] };
+        
+        // Formateador para el día de la semana
+        const dayFormatter = new Intl.DateTimeFormat('es-ES', { weekday: 'short', day: '2-digit', month: '2-digit' });
+
+        rawData.forEach(item => {
+            if (item.t >= start && item.t <= end) {
+                filteredData.x.push(item.t);
+                filteredData.y.push(item.v);
+                filteredData.dates.push(item.t.toISOString().split('T')[0]);
+                // Creamos la etiqueta: "lun, 15/03"
+                filteredData.labels.push(dayFormatter.format(item.t));
+                filteredData.hours.push(item.t.getHours() + (item.t.getMinutes()/60));
+            }
+        });
+        updateVisuals();
+    }
+
+    function calculateStats() {
+        const threshold = parseFloat(document.getElementById('threshold').value);
+        const doseFactor = parseFloat(document.getElementById('dose-factor').value);
+        const dailyOccupancy = parseFloat(document.getElementById('occupancy').value);
+        
+        const sum = filteredData.y.reduce((a,b) => a + b, 0);
+        const avg = sum / filteredData.y.length;
+        const max = Math.max(...filteredData.y);
+        const overLimit = (filteredData.y.filter(v => v > threshold).length / filteredData.y.length * 100).toFixed(1);
+
+        const totalDays = (filteredData.y.length * 0.5) / 24; 
+        const dose = (avg * (totalDays * dailyOccupancy) * doseFactor).toFixed(4);
+
+        document.getElementById('quick-stats').innerHTML = `
+            <div class="stat-item">Promedio: ${avg.toFixed(1)} Bq/m³</div>
+            <div class="stat-item">Máximo: ${max.toFixed(1)} Bq/m³</div>
+            <div class="stat-item ${overLimit > 0 ? 'warning' : ''}">Sobre Límite: ${overLimit}%</div>
+            <div class="stat-item dose-highlight">Dosis Estimada: ${dose} mSv</div>
+        `;
+    }
+
+    function updateVisuals() {
+        if (filteredData.x.length === 0) return;
+        calculateStats();
+        renderTimeline();
+        renderHeatmap();
+        renderHistogram();
+    }
+
+    function renderTimeline() {
+        const style = document.getElementById('line-style').value;
+        const threshold = document.getElementById('threshold').value;
+        const trace = {
+            x: filteredData.x, y: filteredData.y,
+            type: style === 'bar' ? 'bar' : 'scattergl',
+            mode: style === 'bar' ? '' : style,
+            fill: style === 'lines' ? 'tozeroy' : 'none',
+            line: { color: '#3498db', width: 1.5 },
+            marker: { color: '#2c3e50', size: 3 },
+            name: 'Nivel Radón'
+        };
+
+        const layout = {
+            margin: { t: 30, b: 40, l: 60, r: 20 },
+            hovermode: 'x unified',
+            yaxis: { title: 'Bq/m³', gridcolor: '#eee' },
+            shapes: [{
+                type: 'line', y0: threshold, y1: threshold, x0: 0, x1: 1, xref: 'paper',
+                line: { color: 'rgba(231, 76, 60, 0.4)', width: 2, dash: 'dash' }
+            }]
+        };
+        Plotly.newPlot('timeline', [trace], layout, {responsive: true});
+    }
+
+    function renderHeatmap() {
+        const threshold = parseFloat(document.getElementById('threshold').value);
+        
+        const trace = {
+            x: filteredData.labels, // Usamos las etiquetas con día de la semana
+            y: filteredData.hours, 
+            z: filteredData.y,
+            type: 'heatmap',
+            // Escala de Verde a Rojo pasando por Amarillo
+            colorscale: [
+                [0, '#27ae60'],      // Verde (Bajo)
+                [0.5, '#f1c40f'],    // Amarillo (Medio)
+                [1, '#c0392b']       // Rojo (Alto)
+            ],
+            colorbar: { title: 'Bq/m³' },
+            hovertemplate: 'Día: %{x}<br>Hora: %{y}:00<br>Nivel: %{z} Bq/m³<extra></extra>'
+        };
+
+        const layout = {
+            margin: { t: 30, b: 80, l: 60, r: 20 },
+            yaxis: { title: 'Hora del Día', autorange: 'reversed', dtick: 4 },
+            xaxis: { title: 'Fecha y Día', tickangle: -45 }
+        };
+        Plotly.newPlot('heatmap', [trace], layout, {responsive: true});
+    }
+
+    function renderHistogram() {
+        const threshold = parseFloat(document.getElementById('threshold').value);
+        const trace = { x: filteredData.y, type: 'histogram', marker: { color: '#95a5a6' } };
+        const layout = {
+            margin: { t: 30, b: 40, l: 60, r: 20 },
+            xaxis: { title: 'Concentración Bq/m³' },
+            shapes: [{
+                type: 'line', x0: threshold, x1: threshold, y0: 0, y1: 1, yref: 'paper',
+                line: { color: 'red', width: 2, dash: 'dot' }
+            }]
+        };
+        Plotly.newPlot('histogram', [trace], layout, {responsive: true});
+    }
+</script>
+
+</body>
+</html>
